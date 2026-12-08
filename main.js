@@ -32,6 +32,7 @@ module.exports = class QuickColorHighlights extends Plugin {
 
 		// Reading view: <mark>p text</mark> -> pink <mark>text</mark>
 		this.registerMarkdownPostProcessor((el) => {
+			this.wrapLooseHighlights(el);
 			el.querySelectorAll("mark").forEach((m) => this.colorMark(m));
 		});
 
@@ -69,6 +70,38 @@ module.exports = class QuickColorHighlights extends Plugin {
 		mark.style.cssText = colorVars(rule);
 	}
 
+	// Obsidian ignores ==p text == (space before the closing ==) and leaves it as plain text,
+	// possibly split by a link. Wrap it in a <mark> ourselves.
+	// ponytail: first loose highlight per text node only; loop if people write several on one line.
+	wrapLooseHighlights(el) {
+		const rules = this.activeRules();
+		if (!rules.length) return;
+		const open = new RegExp(`==(${rules.map((r) => escapeRegex(r.key)).join("|")}) `);
+		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+		const starts = [];
+		while (walker.nextNode()) {
+			const n = walker.currentNode;
+			if (open.test(n.data) && !n.parentElement.closest("code, pre, mark")) starts.push(n);
+		}
+		for (const node of starts) {
+			const m = open.exec(node.data);
+			let endNode = null, endIdx = node.data.indexOf("==", m.index + m[0].length);
+			if (endIdx !== -1) endNode = node;
+			else for (let s = node.nextSibling; s; s = s.nextSibling) {
+				if (s.nodeType === Node.TEXT_NODE && (endIdx = s.data.indexOf("==")) !== -1) { endNode = s; break; }
+			}
+			if (!endNode) continue;
+			const range = document.createRange();
+			range.setStart(node, m.index);
+			range.setEnd(endNode, endIdx + 2);
+			const mark = document.createElement("mark");
+			mark.append(range.extractContents());
+			range.insertNode(mark);
+			mark.firstChild.data = mark.firstChild.data.slice(2); // drop opening ==
+			mark.lastChild.data = mark.lastChild.data.slice(0, -2); // drop closing ==
+		}
+	}
+
 	buildDecorations(view) {
 		const builder = new RangeSetBuilder();
 		const rules = this.activeRules();
@@ -76,7 +109,8 @@ module.exports = class QuickColorHighlights extends Plugin {
 
 		const re = new RegExp(`==(${rules.map((r) => escapeRegex(r.key)).join("|")}) ([^=\\n]+?)==`, "g");
 		const sel = view.state.selection.main;
-		const livePreview = view.state.field(editorLivePreviewField, false) ?? false;
+		// Kanban's card editor isn't flagged as Live Preview, but should hide the prefix too
+		const livePreview = (view.state.field(editorLivePreviewField, false) ?? false) || !!view.dom.closest(".kanban-plugin");
 
 		for (const { from, to } of view.visibleRanges) {
 			const text = view.state.doc.sliceString(from, to);
@@ -88,13 +122,19 @@ module.exports = class QuickColorHighlights extends Plugin {
 				const prefixFrom = start + 2; // after "=="
 				const prefixTo = prefixFrom + rule.key.length + 1; // key + space
 
-				builder.add(start, end, Decoration.mark({
-					class: "qch-mark",
-					attributes: { style: colorVars(rule) },
-				}));
-				// Hide the "p " prefix in Live Preview unless the cursor is in this highlight
-				if (livePreview && !(sel.from <= end && sel.to >= start)) {
-					builder.add(prefixFrom, prefixTo, Decoration.replace({}));
+				// Space before closing ==: Obsidian won't hide the == markers, so we do
+				const loose = /\s$/.test(m[2]);
+				const hide = livePreview && !(sel.from <= end && sel.to >= start);
+				const style = Decoration.mark({ class: "qch-mark", attributes: { style: colorVars(rule) } });
+
+				if (loose) {
+					if (hide) builder.add(start, prefixTo, Decoration.replace({}));
+					builder.add(prefixTo, end - 2, style);
+					if (hide) builder.add(end - 2, end, Decoration.replace({}));
+				} else {
+					builder.add(start, end, style);
+					// Hide the "p " prefix in Live Preview unless the cursor is in this highlight
+					if (hide) builder.add(prefixFrom, prefixTo, Decoration.replace({}));
 				}
 			}
 		}
